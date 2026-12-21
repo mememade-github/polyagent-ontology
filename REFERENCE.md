@@ -6,9 +6,9 @@
 ## Privilege boundary
 
 This DevContainer is **not** a security sandbox. The container mounts the
-host's `/var/run/docker.sock` and the in-container user is in the
-`docker` group, which Docker's official documentation describes as
-equivalent to host root: anyone inside the container can launch
+host's `/var/run/docker.sock` and gives the in-container user access to
+it (through the `docker` group or a proxy owned by that user), which
+Docker's official documentation describes as equivalent to host root: anyone inside the container can launch
 privileged containers, mount the host filesystem, and execute as root
 on the host. This is required so that commands like
 `docker compose build` and `devcontainer up` from inside the container
@@ -49,23 +49,36 @@ The second column is the value in effect with an unedited copy of
 
 ## Docker from inside the container
 
-The container uses the host's Docker daemon through the mounted
-`/var/run/docker.sock`; this is not Docker-in-Docker (see
-[Privilege boundary](#privilege-boundary)). It needs the mounted socket, the
-in-container user in the `docker` group, and, for `devcontainer` commands, the
-`devcontainer` CLI.
+The container uses the host's Docker daemon through the host socket, which
+`docker-compose.yml` mounts at `/var/run/docker-host.sock`; clients in the
+container use `/var/run/docker.sock`. This is not Docker-in-Docker (see
+[Privilege boundary](#privilege-boundary)). It needs the mounted socket, `socat`
+from the image, and, for `devcontainer` commands, the `devcontainer` CLI.
 
-Startup step 1 lets the `docker` group use the socket. When the socket's group
-number is not 0 and differs from the container's `docker` group, the step
-changes the `docker` group's number to the socket's and leaves the socket alone.
-When the socket's group is 0, as some daemons hand it over, the step changes the
-socket's group to `docker` instead. The socket is shared, so every container
-that mounts it sees that new group. Where the mounted socket is the host's own
-file, as with a daemon on a Linux host, the host sees it too, and any host group
-with that number gains access to the daemon. A socket recreated after the start
-keeps its own group until the next start. When the step cannot read or change
-the group, it prints a WARN and startup continues; Docker commands run as the
-container user can then fail with permission denied.
+Startup step 1 follows the devcontainers `docker-outside-of-docker` feature and
+never changes the mounted socket, which every container on the daemon shares:
+
+- When the socket's group number equals the container's `docker` group, or is
+  not 0 and no group in the container has it (the step then gives that number to
+  `docker`), `/var/run/docker.sock` becomes a link to the mounted socket. A
+  changed `docker` number reaches only processes whose groups are set after the
+  step, so open a new terminal; a terminal of a VS Code server that was already
+  running may need a window reload.
+- Otherwise (group 0, as Docker Desktop hands it over, or a number another group
+  in the container holds), the step starts a `socat` proxy at
+  `/var/run/docker.sock`, owned by the container user with mode 660, and checks
+  that the daemon answers through it. The proxy log is
+  `/tmp/polyagent-docker-proxy.log`. If the proxy exits later, Docker access is
+  lost without a warning until the container restarts; restarting the container
+  starts it again.
+
+The step runs under a lock, so the entrypoint run and path A's
+`postCreateCommand` run do not start two proxies. Each failure (no mounted
+socket, an unreadable group, a failed `groupmod` or link, a proxy that does not
+start or does not reach the daemon) prints a WARN and startup continues. The
+session-start hooks check only that `/var/run/docker.sock` exists. A wrong mount
+or a missing `socat` is not fixed by a restart: correct it, rebuild the image,
+and recreate the container.
 
 | Works through the socket | Not possible in the container |
 |--------------------------|-------------------------------|
@@ -141,8 +154,9 @@ startup setup, and a non-interactive bash or a zsh started directly by
 ```
 Dockerfile ENTRYPOINT → entrypoint.sh (every container start)
   └── setup-env.sh (path A's postCreateCommand runs it once more when the
-        container is created; the two runs can overlap in time, and only the
-        Codex update in step 4 is serialized, by the launcher's flock)
+        container is created; the two runs can overlap in time; the Docker
+        socket setup in step 1 and the Codex update in step 4 are each
+        serialized by a flock)
         [1/6] Permissions   — Docker socket access, git core.filemode,
                               git safe.directory '*' (for mounts whose owner
                               differs from the container user; it turns off
@@ -205,14 +219,18 @@ After configuration changes, A uses **Dev Containers: Rebuild Container**.
 For B, run these commands from the repository root:
 
 ```bash
-# Reapply configuration
-docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --build --force-recreate
+# Reapply configuration (rebuild the image and recreate the container)
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d --build --force-recreate --remove-orphans
 # Check status and logs
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml ps
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml logs
 # Stop
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml down
 ```
+
+`--remove-orphans` removes containers of the same Compose project
+(`COMPOSE_PROJECT_NAME`) whose service is no longer in the file, such as one
+left by a renamed service; containers of other projects are not touched.
 
 The connection step is in [Quick start, path B](README.md#quick-start).
 
@@ -299,28 +317,34 @@ The DevContainer intentionally pulls latest releases at build/run time:
   when `claude update` exits 0 and the version is unchanged; a failed update
   prints a WARN, the version still in use, and the tail of its output, and
   startup continues.
-- **Codex update**: every container start reconciles the launcher symlinks and
-  delegates refresh to `/usr/local/bin/codex-launcher --update-only`, which
-  updates the real binary with `npm install -g --prefix ~/.npm-global
-  @openai/codex@latest`, unless `SKIP_CODEX_UPDATE=1` is set. Its exit status
-  tells startup what happened: 0 when Codex was reinstalled or already matched
-  the latest version (or, with `SKIP_CODEX_UPDATE=1`, when the install was
-  neither checked nor changed), 3 when the latest version could not be checked (npm
-  missing, or the registry unreachable while `~/.npm-global/bin/codex` is
-  executable) and the install was left as it was, 4 when
-  the reinstall failed and a working previous install was restored, and 5 when
-  the reinstall failed and no working `codex` is installed. Startup prints "already
-  latest" only for 0 with an unchanged version; 3, 4, 5, and any other status
-  print a WARN, and 4, 5, and other statuses add the tail of the npm output.
-  Startup continues in every case. A failed reinstall moves the previous
-  package aside first and restores it, and with the registry unreachable an
-  existing executable is never removed; with the registry unreachable and no
-  executable, the reinstall is still tried. The same launcher
-  performs the preflight before every new `codex` process; there a failed
-  reinstall prints one line on stderr, nothing is added to stdout, and a
-  skipped or unchecked update is silent. Codex's built-in
-  `codex update` is **not** used: it targets the root-owned default npm prefix
-  (`/usr/lib/node_modules`) and fails as the unprivileged `vscode` user.
+- **Codex update**: every container start reconciles the launcher symlinks,
+  then (`setup-env.sh` step 4) skips refresh with a WARN if neither
+  `~/.npm-global/bin/codex` nor `npm` is present, or prints `Skipped
+  (SKIP_CODEX_UPDATE=1)` when `SKIP_CODEX_UPDATE=1` is set (without calling the
+  launcher in either case). Otherwise startup delegates to
+  `/usr/local/bin/codex-launcher --update-only`, which updates
+  `~/.npm-global/bin/codex` via `npm install -g --prefix ~/.npm-global
+  @openai/codex@latest`. Whenever the launcher itself runs (`--update-only` or
+  each new launcher-mediated `codex` process — under `flock` when available),
+  it first recovers any `.codex-pkg-bak` left by an interrupted reinstall
+  (restoring it if the installed package is missing or unhealthy, or deleting
+  the stale backup if already healthy), even when `SKIP_CODEX_UPDATE=1` or
+  offline. Before reinstalling, it moves the previous package aside and
+  restores it on failure; when the registry is unreachable, an existing
+  executable is never removed (with no executable, reinstall is still tried).
+  Codex's built-in `codex update` is **not** used because it targets root-owned
+  `/usr/lib/node_modules`.
+
+  | `--update-only` exit | Meaning | Startup (`setup-env.sh` step 4) | Interactive `codex` preflight |
+  |----------------------|---------|---------------------------------|-------------------------------|
+  | `0` | Reinstalled, already latest, or direct `--update-only` with `SKIP_CODEX_UPDATE=1` | Prints `already latest` when unchanged, or `<before> → <after>` when changed | Silent |
+  | `3` | Latest version unchecked (`npm` missing, or registry unreachable with executable binary) | Prints `WARN` | Silent |
+  | `4` | Reinstall failed; working previous install restored | Prints `WARN` + npm output tail | One line on stderr |
+  | `5` / other | Reinstall failed with no working binary, or unexpected error (e.g., backup recovery I/O failure) | Prints `WARN` + npm output tail | One line on stderr |
+
+  Startup continues in every case. Interactive preflight never writes to
+  stdout; the diagnostics above cover the preflight phase only (a missing
+  executable at launch separately prints an error on stderr and exits `127`).
 - **Antigravity updates**: `agy update` runs on every container start
   (`setup-env.sh` step 6), unless `SKIP_AGY_UPDATE=1` is set. A failed update
   prints a WARN and the tail of its output, keeps the installed binary, and
@@ -387,8 +411,11 @@ SessionStart and PreToolUse (`run_command`), calling
 `.agents/hooks/claude-hooks-adapter.sh` from `.agents/`. The unmodified Claude
 hooks receive `CLAUDE_PROJECT_DIR` set to the git root of the command's `Cwd`,
 or to `Cwd` itself when it is not inside a repository. When `Cwd` is given but
-is not a directory, the gate finds no repository, so a push is reported as not
-checked; the credential check on the command text still runs:
+is not a directory, the gate runs from `/` so a push without `-C` (or with
+`git -C .` or `git -C $PWD`) finds no repository and is reported as not
+checked, while an absolute `git -C <path>` still checks that target repository
+(a relative `-C` resolves from `/`, and the credential check on the command
+text still runs):
 
 | agy event | Claude hook | agy answer |
 |-----------|-------------|------------|
@@ -414,9 +441,11 @@ config visible from the target repository. A push or credential hidden in a
 variable, `eval`, an alias, or a script file is not seen. Each push, the text
 between `;`, `|`, `&`, `(`, `)` and newlines that contains `git … push`, is
 checked against a repository the gate infers from the text: that push's
-`git -C <path>` (a path without spaces, quotes removed), else
+`git -C <path>` (a path without spaces, quotes removed; expands `$PWD`,
+`${PWD}`, `$(pwd)`, and `$CLAUDE_PROJECT_DIR` / `${CLAUDE_PROJECT_DIR}`, or
+Codex `$CODEX_PROJECT_DIR` / `${CODEX_PROJECT_DIR}`), else
 `CLAUDE_PROJECT_DIR` (Codex: `CODEX_PROJECT_DIR`), else the current directory;
-a preceding `cd` or a variable is not followed. When no repository is found
+a preceding `cd` or other variables are not followed. When no repository is found
 for a push, the gate reports `no git repository found at <path>` as not
 checked. The gate does not block force pushes; approval for them is
 the agent's duty in `AGENTS.md` and each vendor's permission settings.
@@ -471,9 +500,9 @@ Two tiers, split by cost:
 `completion-checker.sh` needs no Docker, network, or canonical checkout path,
 and it checks the checkout that contains the script (a worktree's copy checks
 that worktree). It exits 1 when any check failed or could not read its input.
-The Codex TOML parse needs python3 with `tomllib` (Python 3.11 or later). This
-DevContainer's image uses Ubuntu 22.04's python3 3.10, so in the container that
-check is `NOT CHECKED` and the run can still exit 0.
+The Codex TOML parse uses python3's `tomllib` (Python 3.11 or later) or
+`tomli` when installed; when neither is available, that check is reported as
+`NOT CHECKED` and the run can still exit 0.
 
 `verify-template.sh` exits 0 when every required check ran and passed, 1 when
 a check failed, and 2 when nothing failed but a required check (the fast
@@ -605,7 +634,7 @@ evidence that a rule loads.
 ## Shared status and verification
 
 `scripts/git/git-status.sh` reports status and `scripts/meta/completion-checker.sh`
-runs the fast checks. Status finds
+runs the fast checks; upgrade steps are in [UPGRADING.md](UPGRADING.md). Status finds
 nested Git repositories and worktrees, excluding `node_modules` and `.venv`.
 Full and brief output show each repository’s branch, changes and upstream state.
 
