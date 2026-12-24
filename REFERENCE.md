@@ -37,9 +37,9 @@ The second column is the value in effect with an unedited copy of
 
 | Variable | With `.env.example` | Used by | Purpose |
 |----------|---------|---------|---------|
-| `COMPOSE_PROJECT_NAME` | `polyagent-devcontainer` | Docker Compose | Docker namespace |
-| `CONTAINER_NAME` | `polyagent-dev` | docker-compose.yml | Container name |
-| `IMAGE_NAME` | `polyagent-devcontainer` | docker-compose.yml | Image name |
+| `COMPOSE_PROJECT_NAME` | `polyagent-ontology` | Docker Compose | Docker namespace |
+| `CONTAINER_NAME` | `polyagent-ontology-dev` | docker-compose.yml | Container name |
+| `IMAGE_NAME` | `polyagent-ontology-devcontainer` | docker-compose.yml | Image name |
 | `IMAGE_TAG` | `latest` | docker-compose.yml | Image tag |
 | `TZ` | `UTC` | docker-compose.yml | Timezone |
 | `TYPESAFE_API_KEY` | *(empty)* | `.devcontainer/.env` | Optional TypeSafe key; store only in `.devcontainer/.env`; load it in the command before a request |

@@ -24,8 +24,8 @@ cp .devcontainer/.env.example .devcontainer/.env
 ```
 
 In `.devcontainer/.env`, `COMPOSE_PROJECT_NAME` is the project and volume prefix
-(for example, `my-project`), and `CONTAINER_NAME` is the container name used by
-`docker exec` below (for example, `my-project-dev`). Both identifiers are unique
+(this instance: `polyagent-ontology`), and `CONTAINER_NAME` is the container name used by
+`docker exec` below (this instance: `polyagent-ontology-dev`). Both identifiers are unique
 per instance; the other settings are listed in [Configuration](REFERENCE.md#configuration-devcontainerenv).
 
 **A: VS Code.** Attach does not apply `devcontainer.json`.
@@ -41,7 +41,7 @@ code .
 ```bash
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml build
 docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.yml up -d
-docker exec -it my-project-dev bash
+docker exec -it polyagent-ontology-dev bash
 ```
 
 For settings, operations, and differences between A and B, see [DevContainer lifecycle](REFERENCE.md#devcontainer-lifecycle).

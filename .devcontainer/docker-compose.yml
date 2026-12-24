@@ -6,8 +6,8 @@
 
 services:
   polyagent-devcontainer:
-    container_name: ${CONTAINER_NAME:-polyagent-dev}
-    image: ${IMAGE_NAME:-polyagent-devcontainer}:${IMAGE_TAG:-latest}
+    container_name: ${CONTAINER_NAME:-polyagent-ontology-dev}
+    image: ${IMAGE_NAME:-polyagent-ontology-devcontainer}:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile
